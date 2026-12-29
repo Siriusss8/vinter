@@ -112,6 +112,7 @@
         "src/lib/i18n.js",
         "src/lib/extract.js",
         "src/lib/age.js",
+        "src/lib/cache.js",
         "src/lib/filters.js",
         "src/lib/dhash.js",
         "src/lib/queue.js",

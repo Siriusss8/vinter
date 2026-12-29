@@ -2,12 +2,10 @@
 // sellers (cached, rate-limited) and hides or dims listings that fail the filters.
 (() => {
   'use strict';
-  const { i18n, extract, age, filters, dhash, queue, limiter: limiterLib } = globalThis.Vinter;
+  const { i18n, extract, age, cache, filters, dhash, queue, limiter: limiterLib } = globalThis.Vinter;
   const ext = globalThis.chrome;
 
-  const SELLER_TTL = 24 * 3600 * 1000;
-  const MISSING_TTL = 6 * 3600 * 1000;
-  const MAX_CACHED_SELLERS = 5000;
+  const PERSIST_INTERVAL = 5000;
   // Pacing is decided by the shared limiter in the background worker; this is only a
   // per-tab floor in case the worker is unreachable.
   const LOCAL_FLOOR = 1000;
@@ -22,8 +20,14 @@
     nextPage: 4, // HTML of the next results page
     nextProfile: 5,
     nextRecent: 6,
+    refresh: 7, // out-of-date sellers whose old verdict is already shown
   });
   const LAST_PAGE_PRIORITY = P.pageRecent;
+  const WORK = Object.freeze({
+    near: { profile: P.nearProfile, recent: P.nearRecent, refresh: P.refresh },
+    page: { profile: P.pageProfile, recent: P.pageRecent, refresh: P.refresh },
+    next: { profile: P.nextProfile, recent: P.nextRecent, refresh: null }, // refreshed if the user goes there
+  });
   const FETCH_TIMEOUT = 20000;
   // A lookup that keeps failing is skipped for a while, so it can't hold back the
   // rest of the page or the next-page preparation.
@@ -57,6 +61,7 @@
     // Next results page: { href, status: 'queued'|'ready'|'failed', sellers: number[] }
     next: null,
     hiddenCount: 0,
+    uncheckedCount: 0, // cards shown unfiltered because their seller could not be checked
     unresolved: [], // itemIds on screen without a known seller (last pass)
     pausedUntil: 0, // shared limiter pause, as last reported by the background
   };
@@ -113,27 +118,57 @@
 
   // ---------------------------------------------------------------- storage
 
+  const unsaved = { sellers: new Set(), learned: false };
   let persistTimer = 0;
+  // Not a debounce: lookups arrive steadily for minutes, and each one would push the
+  // save back until the tab is closed and everything is lost.
   function persistSoon() {
-    clearTimeout(persistTimer);
+    if (persistTimer) return;
     persistTimer = setTimeout(() => {
-      const now = Date.now();
-      const entries = [...state.sellers.values()]
-        .filter((s) => now - s.fetchedAt < SELLER_TTL)
-        .sort((a, b) => b.fetchedAt - a.fetchedAt)
-        .slice(0, MAX_CACHED_SELLERS);
-      ext.storage.local.set({ sellers: entries, ageLearned: state.estimator.toJSON() }).catch(() => {});
-    }, 2000);
+      persistTimer = 0;
+      persist().catch(() => {});
+    }, PERSIST_INTERVAL);
+  }
+
+  async function persist() {
+    const data = {};
+    for (const id of unsaved.sellers) data[cache.storageKey(id)] = state.sellers.get(id);
+    if (unsaved.learned) data.ageLearned = state.estimator.toJSON();
+    unsaved.sellers.clear();
+    unsaved.learned = false;
+    await ext.storage.local.set(data);
+  }
+
+  function storeSeller(seller) {
+    state.sellers.set(seller.id, seller);
+    unsaved.sellers.add(seller.id);
+    persistSoon();
+    scheduleApply();
+  }
+
+  // Take over a seller from storage. Returns false if it adds nothing to what we have.
+  function adoptSeller(stored) {
+    const mine = state.sellers.get(stored.id);
+    const merged = cache.merge(mine, stored);
+    if (merged === mine) return false;
+    state.sellers.set(stored.id, merged);
+    return true;
+  }
+
+  function adoptLearned(points) {
+    const now = Date.now();
+    for (const [id, evidence] of new age.AgeEstimator(Array.isArray(points) ? points : []).toJSON()) {
+      state.estimator.learn(id, evidence, now);
+    }
   }
 
   async function load() {
-    const data = await ext.storage.local.get(['settings', 'sellers', 'ageLearned']).catch(() => ({}));
+    const data = await ext.storage.local.get(null).catch(() => ({}));
     state.settings = filters.sanitize(data.settings);
-    state.estimator = new age.AgeEstimator(Array.isArray(data.ageLearned) ? data.ageLearned : []);
-    const now = Date.now();
-    for (const s of Array.isArray(data.sellers) ? data.sellers : []) {
-      if (s && s.id && now - s.fetchedAt < (s.missing ? MISSING_TTL : SELLER_TTL)) state.sellers.set(s.id, s);
-    }
+    adoptLearned(data.ageLearned);
+    const { sellers, expired } = cache.readAll(data);
+    sellers.forEach(adoptSeller);
+    if (expired.length) ext.storage.local.remove(expired).catch(() => {});
   }
 
   function saveSettings(next) {
@@ -143,7 +178,17 @@
   }
 
   ext.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !changes.settings) return;
+    if (area !== 'local') return;
+    // Lookups saved by other tabs (our own come back here too and add nothing).
+    let adopted = false;
+    for (const key of Object.keys(changes)) {
+      const { newValue } = changes[key];
+      if (key.startsWith(cache.PREFIX) && cache.isUsable(newValue) && adoptSeller(newValue)) adopted = true;
+    }
+    if (changes.ageLearned) adoptLearned(changes.ageLearned.newValue);
+    if (adopted) scheduleApply();
+
+    if (!changes.settings) return;
     const next = filters.sanitize(changes.settings.newValue);
     if (JSON.stringify(next) === JSON.stringify(state.settings)) return;
     state.settings = next;
@@ -249,14 +294,18 @@
 
   function sellerFresh(id) {
     const s = state.sellers.get(id);
-    return s && Date.now() - s.fetchedAt < (s.missing ? MISSING_TTL : SELLER_TTL) ? s : null;
+    return cache.isFresh(s) ? s : null;
+  }
+
+  function gaveUp(key) {
+    const failedAt = state.failed.get(key);
+    return Boolean(failedAt) && Date.now() - failedAt < GIVE_UP_MS;
   }
 
   // A pass over the page records what it needs; applyAll() then queues new jobs,
   // re-prioritizes existing ones and drops jobs nothing needs any more.
   function want(key, priority, start) {
-    const failedAt = state.failed.get(key);
-    if (failedAt && Date.now() - failedAt < GIVE_UP_MS) return;
+    if (gaveUp(key)) return;
     const w = state.wants.get(key);
     if (!w || priority < w.priority) state.wants.set(key, { priority, start });
   }
@@ -277,18 +326,32 @@
     want(`f${seller.id}`, priority, (p) => requestRecent(seller, p));
   }
 
-  // Seller filters that apply to a seller we have (or need) data for.
-  function wantSellerWork(sellerId, profilePriority, recentPriority, s) {
-    const seller = sellerFresh(sellerId);
+  // The filter verdict for a seller, or null if it isn't known yet. Records whatever
+  // lookups are still needed; `work` (see WORK) sets their priorities.
+  function wantSellerWork(sellerId, work, s) {
+    const now = Date.now();
+    const cached = state.sellers.get(sellerId);
+    const seller = cache.isUsable(cached, now) ? cached : null;
+    if (seller && seller.missing) return null;
+    const ageDays = s.minAgeDays > 0 ? state.estimator.ageDays(sellerId, now, seller && seller.evidence) : null;
+
     if (!seller) {
-      wantSeller(sellerId, profilePriority);
+      if (filters.passesOnId(s, ageDays)) return { reasons: [], needsRecent: false };
+      wantSeller(sellerId, work.profile);
       return null;
     }
-    if (seller.missing) return null;
-    const ageDays = s.minAgeDays > 0 ? state.estimator.ageDays(sellerId, Date.now(), seller.evidence) : null;
-    const result = filters.evaluate(seller, s, { ageDays });
-    if (result.needsRecent) wantRecent(seller, recentPriority);
-    return result;
+    if (cache.isFresh(seller, now)) {
+      const result = filters.evaluate(seller, s, { now, ageDays });
+      if (result.needsRecent) wantRecent(seller, work.recent);
+      return result;
+    }
+    const { reasons, refresh } = filters.evaluateStale(seller, s, { now, ageDays });
+    if (refresh === 'now') {
+      wantSeller(sellerId, work.profile);
+      return null;
+    }
+    if (refresh === 'later' && work.refresh !== null) wantSeller(sellerId, work.refresh);
+    return { reasons, needsRecent: false };
   }
 
   function requestSeller(id, priority) {
@@ -298,19 +361,19 @@
         const json = await getJson(`/api/v2/users/${id}`);
         const now = Date.now();
         const prev = state.sellers.get(id);
-        if (!json || !json.user) {
-          state.sellers.set(id, { id, missing: true, fetchedAt: now });
+        if (!json) {
+          storeSeller({ id, missing: true, fetchedAt: now });
         } else {
-          const evidence = age.evidenceFromUser(json.user);
-          state.estimator.learn(id, evidence, now);
-          const next = filters.normalizeUser(json.user, evidence, now);
+          const user = filters.userFromPayload(json);
+          if (!user) throw new Error('unexpected user response'); // API changed: don't cache it
+          const evidence = age.evidenceFromUser(user);
+          if (state.estimator.learn(id, evidence, now)) unsaved.learned = true;
+          const next = filters.normalizeUser(user, evidence, now);
           // Keep the recent-review average; evaluate() refetches it only if the
           // review count changed since it was computed.
           if (prev && prev.recent) next.recent = prev.recent;
-          state.sellers.set(id, next);
+          storeSeller(next);
         }
-        persistSoon();
-        scheduleApply();
       }, priority)
       .catch(onJobError(`u${id}`));
   }
@@ -322,11 +385,11 @@
         const json = await getJson(
           `/api/v2/user_feedbacks?user_id=${seller.id}&page=1&per_page=${filters.RECENT_WINDOW}&by=user`
         );
+        if (json && !Array.isArray(json.user_feedbacks)) throw new Error('unexpected feedback response');
         const current = state.sellers.get(seller.id);
         if (current && !current.missing) {
-          current.recent = { ...filters.recentFromFeedbacks(json && json.user_feedbacks), reviews: current.reviews };
-          persistSoon();
-          scheduleApply();
+          const recent = { ...filters.recentFromFeedbacks(json && json.user_feedbacks), reviews: current.reviews };
+          storeSeller({ ...current, recent });
         }
       }, priority)
       .catch(onJobError(`f${seller.id}`));
@@ -385,7 +448,7 @@
     if (state.pagePending > 0) return;
     if (state.next.status === 'queued') want(`n${href}`, P.nextPage, (p) => requestNextPage(href, p));
     else if (state.next.status === 'ready') {
-      for (const id of state.next.sellers) wantSellerWork(id, P.nextProfile, P.nextRecent, s);
+      for (const id of state.next.sellers) wantSellerWork(id, WORK.next, s);
     }
   }
 
@@ -471,19 +534,17 @@
     const sellerId = state.itemSeller.get(itemId);
     if (!sellerId) {
       state.unresolved.push(itemId);
+      state.uncheckedCount++;
       return clearCard(card);
     }
 
     const near = state.nearCards.has(card);
     const reasons = [];
     if (filters.needsSeller(s)) {
-      const result = wantSellerWork(
-        sellerId,
-        near ? P.nearProfile : P.pageProfile,
-        near ? P.nearRecent : P.pageRecent,
-        s
-      );
+      const result = wantSellerWork(sellerId, near ? WORK.near : WORK.page, s);
       if (result) reasons.push(...result.reasons);
+      const failed = result ? result.needsRecent && gaveUp(`f${sellerId}`) : !sellerFresh(sellerId) && gaveUp(`u${sellerId}`);
+      if (failed) state.uncheckedCount++;
     }
     if (s.flagReusedPhotos) {
       const img = card.querySelector('img[data-testid$="--image--img"]');
@@ -500,6 +561,7 @@
 
   function applyAll() {
     state.hiddenCount = 0;
+    state.uncheckedCount = 0;
     state.unresolved = [];
     state.wants = new Map();
     for (const card of state.nearCards) if (!card.isConnected) state.nearCards.delete(card);
@@ -737,9 +799,10 @@
     else if (state.pausedUntil > Date.now() && requests.size) ui.status.textContent = t('statusPaused');
     else {
       let text = t('status', { hidden: state.hiddenCount, pending: state.pagePending });
+      if (state.uncheckedCount) text += ' · ' + t('statusUnchecked', { n: state.uncheckedCount });
       const next = state.next;
       if (state.pagePending === 0 && next && next.status === 'ready') {
-        const left = [...state.wants.values()].filter((w) => w.priority > LAST_PAGE_PRIORITY).length;
+        const left = [...state.wants.values()].filter((w) => w.priority > LAST_PAGE_PRIORITY && w.priority < P.refresh).length;
         text += ' · ' + (left ? t('statusNext', { pending: left }) : t('statusNextReady'));
       } else if (state.pagePending === 0 && next && next.status === 'queued') {
         text += ' · ' + t('statusNext', { pending: '…' });

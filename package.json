@@ -5,6 +5,7 @@
   "description": "Browser extension adding seller filters to Vinted search.",
   "license": "MIT",
   "scripts": {
+    "test": "node --test",
     "lint": "web-ext lint --source-dir vinter",
     "build": "web-ext build --source-dir vinter --artifacts-dir dist --overwrite-dest",
     "start:firefox": "web-ext run --source-dir vinter --target firefox-desktop --start-url https://www.vinted.it/catalog?search_text=nike",

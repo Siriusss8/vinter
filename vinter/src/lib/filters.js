@@ -47,6 +47,13 @@
     ['minReviews', 'minRating', 'minAgeDays', 'maxInactiveDays', 'minRecentRating'].filter((k) => s[k] > 0).length +
     (s.flagReusedPhotos ? 1 : 0);
 
+  // The user in a /api/v2/users response, or null if it doesn't look like one. Without
+  // this check a renamed field would read as "0 reviews" or "seller does not exist".
+  function userFromPayload(json) {
+    const user = json && json.user;
+    return user && typeof user === 'object' && user.id && 'feedback_count' in user ? user : null;
+  }
+
   // Reduce the raw /api/v2/users payload to what the filters need (keeps the cache small).
   function normalizeUser(user, evidenceMs, now = Date.now()) {
     const lastSeen = Date.parse(user.last_loged_on_ts);
@@ -108,6 +115,29 @@
     return { reasons, needsRecent };
   }
 
+  // True when account age is the only seller filter and the estimate from the ID alone
+  // already passes it. A profile can only prove an account older, so no lookup is needed.
+  function passesOnId(s, ageDays) {
+    const ageOnly = s.minAgeDays > 0 && !needsSeller({ ...s, minAgeDays: 0 });
+    return ageOnly && ageDays !== null && ageDays >= s.minAgeDays;
+  }
+
+  // evaluate() for a profile that is out of date. Review counts, account age and the
+  // last-seen date only move forward, so some old verdicts still hold:
+  // - refresh 'none': a new lookup would not change the outcome
+  // - refresh 'later': probably still right; use it and look the seller up when idle
+  // - refresh 'now': can't tell; wait for a new lookup
+  function evaluateStale(seller, s, options) {
+    const { reasons, needsRecent } = evaluate(seller, s, options);
+    // They may well have logged in since, so an old profile can't show inactivity.
+    const reliable = reasons.filter((r) => r.key !== 'rInactive');
+    if (needsRecent || (reasons.length > 0 && !reliable.length)) return { reasons: [], refresh: 'now' };
+    const settled = reliable.length
+      ? reliable.some((r) => r.key === 'rAge')
+      : !(s.minRating > 0 || s.minRecentRating > 0);
+    return { reasons: reliable, refresh: settled ? 'none' : 'later' };
+  }
+
   V.filters = {
     DEFAULTS,
     OPTIONS,
@@ -116,9 +146,12 @@
     needsSeller,
     isActive,
     activeCount,
+    userFromPayload,
     normalizeUser,
     recentFromFeedbacks,
     evaluate,
+    evaluateStale,
+    passesOnId,
   };
   if (typeof module === 'object' && module.exports) module.exports = V.filters;
 })(globalThis);
