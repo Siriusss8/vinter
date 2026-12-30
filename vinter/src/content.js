@@ -258,7 +258,7 @@
   }
 
   // Fetch from the page's origin and report the outcome to the shared limiter, so
-  // all tabs slow down together. Throws RetryLater for anything worth retrying.
+  // all tabs slow down together. Throws RetryLater if the request is worth repeating.
   async function limitedFetch(url, accept) {
     let res;
     try {
@@ -273,20 +273,18 @@
       return { res, type };
     }
     const retryAfter = limiterLib.parseRetryAfter(res.headers.get('retry-after'));
-    if (res.headers.get('cf-mitigated') === 'challenge' || (res.status === 403 && !type.includes('json'))) {
-      report('challenge', retryAfter);
-    } else if (res.status === 429 || res.status === 403) {
-      report('limited', retryAfter);
-    } else {
-      report('error', retryAfter);
-    }
-    throw new queue.RetryLater(`HTTP ${res.status}`);
+    const { outcome, retry } = limiterLib.classifyFailure(res.status, {
+      challenged: res.headers.get('cf-mitigated') === 'challenge',
+      json: type.includes('json'),
+    });
+    report(outcome, retryAfter);
+    throw new (retry ? queue.RetryLater : Error)(`HTTP ${res.status}`);
   }
 
   async function getJson(path) {
     const { res, type } = await limitedFetch(new URL(path, location.origin).href, 'application/json');
     if (res.status === 404) return null;
-    if (!type.includes('json')) throw new queue.RetryLater(`unexpected ${type}`);
+    if (!type.includes('json')) throw new Error(`unexpected ${type}`);
     try {
       return await withTimeout(res.json());
     } catch (err) {
@@ -697,7 +695,6 @@
     ]);
     reset.addEventListener('click', () => {
       saveSettings({ ...filters.DEFAULTS });
-      rebuildPanel();
     });
     const done = el('button', { type: 'button', class: 'web_ui__Button__button web_ui__Button__filled web_ui__Button__medium web_ui__Button__primary vinter-btn' }, [
       el('span', { class: 'web_ui__Button__content' }, [el('span', { class: 'web_ui__Button__label', text: t('done') })]),
@@ -720,14 +717,14 @@
     ]);
   }
 
-  function rebuildPanel() {
+  // Show the current settings, e.g. after a reset or a change made in another tab.
+  function syncPanel() {
     if (!ui.panel) return;
-    const wasOpen = ui.open;
-    const fresh = buildPanel();
-    ui.panel.replaceWith(fresh);
-    ui.panel = fresh;
-    if (wasOpen) setOpen(true);
-    updateStatus();
+    for (const [key] of ROWS) {
+      const control = ui.panel.querySelector(`#vinter-${key}`);
+      if (control.type === 'checkbox') control.checked = state.settings[key];
+      else control.value = String(state.settings[key]);
+    }
   }
 
   function buildChip(template) {
@@ -747,6 +744,7 @@
     anchor.querySelectorAll(':scope > :not(button)').forEach((n) => n.remove()); // drop a cloned open dropdown
     anchor.classList.add('vinter-anchor');
     ui.panel = buildPanel();
+    ui.open = false; // Vinted may have re-rendered the bar while the old panel was open
     anchor.append(ui.panel);
     chip.addEventListener('click', (e) => {
       e.preventDefault();
@@ -861,7 +859,8 @@
 
   function onSettingsChanged() {
     updateChip();
-    applyAll();
+    syncPanel();
+    if (started) applyAll(); // otherwise init() applies them once the page is ready
   }
 
   const mutations = new MutationObserver((records) => {

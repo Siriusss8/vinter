@@ -20,6 +20,18 @@ test('createdAt matches anchors, interpolates between them and never exceeds now
   assert.equal(e.ageDays(9e9, NOW), 0);
 });
 
+test('estimates around the December 2025 ID jump match accounts not in the table', () => {
+  const e = new AgeEstimator();
+  const samples = [
+    [316_300_002, '2025-12-07'], [3_128_000_005, '2026-01-03'], [3_129_000_002, '2026-01-08'],
+    [3_133_000_005, '2026-01-27'], [3_134_000_007, '2026-02-01'],
+  ];
+  for (const [id, date] of samples) {
+    const days = Math.abs(e.createdAt(id, NOW) - Date.parse(`${date}T00:00:00Z`)) / DAY;
+    assert.ok(days <= 3, `${id}: off by ${days} days`);
+  }
+});
+
 test('evidence tightens the estimate for that id and lower ones only', () => {
   const e = new AgeEstimator();
   const id = 215_000_000;
@@ -57,4 +69,38 @@ test('evidenceFromUser returns the earliest valid date', () => {
   assert.equal(evidenceFromUser(null), null);
 });
 
-test.todo('learning about an old account still works once the learned table is full');
+test('learned points that a better one covers are dropped', () => {
+  const e = new AgeEstimator();
+  const at = (d) => Date.parse(`${d}T00:00:00Z`);
+  e.insert(100, at('2020-01-01'));
+  e.insert(300, at('2022-01-01'));
+  e.insert(200, at('2023-01-01')); // 300 already proves an earlier date
+  assert.deepEqual(e.toJSON().map(([id]) => id), [100, 300]);
+  e.insert(400, at('2021-01-01')); // covers 300 as well
+  assert.deepEqual(e.toJSON().map(([id]) => id), [100, 400]);
+  e.insert(400, at('2020-06-01'));
+  assert.deepEqual(e.toJSON(), [[100, at('2020-01-01')], [400, at('2020-06-01')]]);
+});
+
+test('learning about an old account still works once the learned table is full', () => {
+  const e = new AgeEstimator();
+  const start = Date.parse('2023-01-01T00:00:00Z');
+  for (let i = 0; i < 1000; i++) e.learn(200_000_000 + i * 1000, start + i * 3600_000, NOW);
+  const size = e.toJSON().length;
+  assert.ok(size <= 400, `${size}`);
+  const evidence = Date.parse('2015-01-01T00:00:00Z');
+  assert.equal(e.learn(50_000_000, evidence, NOW), true);
+  assert.equal(e.createdAt(50_000_000, NOW), evidence);
+  assert.equal(e.toJSON().length, size);
+});
+
+test('dropping points from a full table costs little accuracy', () => {
+  const e = new AgeEstimator();
+  const start = Date.parse('2023-01-01T00:00:00Z');
+  const id = (i) => 200_000_000 + i * 1000;
+  for (let i = 0; i < 1000; i++) e.learn(id(i), start + i * 3600_000, NOW);
+  for (let i = 0; i < 1000; i++) {
+    const error = e.createdAt(id(i), NOW) - (start + i * 3600_000);
+    assert.ok(error >= 0 && error < 2 * DAY, `${i}: ${error / DAY} days`);
+  }
+});

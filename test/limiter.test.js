@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Limiter, DEFAULTS, parseRetryAfter } = require('../vinter/src/lib/limiter.js');
+const { Limiter, DEFAULTS, classifyFailure, parseRetryAfter } = require('../vinter/src/lib/limiter.js');
 
 const START = 1_000_000;
 
@@ -145,6 +145,28 @@ test('a restored limiter keeps its pause and clamps bad values', (t) => {
     interval: DEFAULTS.minInterval, pausedUntil: START + DEFAULTS.maxBackoff, failures: 0, lastGrant: START, grants: [],
   });
   copy.restore(undefined);
+});
+
+test('repeated errors pause longer until something succeeds', (t) => {
+  const { limiter } = setup(t);
+  const pause = () => limiter.report('error').pausedUntil - START;
+  assert.deepEqual([pause(), pause(), pause()], [5000, 10000, 20000]);
+  for (let i = 0; i < 10; i++) pause();
+  assert.equal(pause(), DEFAULTS.maxErrorPause);
+  limiter.report('ok');
+  limiter.pausedUntil = 0;
+  assert.equal(pause(), 5000);
+  assert.equal(limiter.interval, DEFAULTS.minInterval, 'errors do not slow the normal pace');
+});
+
+test('classifyFailure retries only what may succeed next time', () => {
+  const of = (status, info) => Object.values(classifyFailure(status, info));
+  assert.deepEqual(of(429, { json: true }), ['limited', true]);
+  assert.deepEqual(of(403, { json: true }), ['limited', true]);
+  assert.deepEqual(of(403, { json: false }), ['challenge', true]);
+  assert.deepEqual(of(503, { challenged: true }), ['challenge', true]);
+  for (const status of [408, 500, 502, 503]) assert.deepEqual(of(status), ['error', true], `${status}`);
+  for (const status of [400, 401, 410, 422]) assert.deepEqual(of(status), ['error', false], `${status}`);
 });
 
 test('parseRetryAfter reads seconds and dates', () => {

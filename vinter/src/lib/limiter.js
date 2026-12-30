@@ -34,7 +34,8 @@
     baseBackoff: 10000,
     maxBackoff: 300000,
     challengePause: 120000, // Cloudflare challenge: the user has to browse normally to clear it
-    errorPause: 5000,
+    errorPause: 5000, // doubles while nothing succeeds, up to maxErrorPause
+    maxErrorPause: 60000,
   });
 
   class Limiter {
@@ -44,6 +45,7 @@
       this.interval = this.o.startInterval;
       this.pausedUntil = 0;
       this.failures = 0;
+      this.errors = 0;
       this.okStreak = 0;
       this.lastGrant = 0;
       this.grants = []; // { at, near } within the last `window`, oldest first
@@ -110,6 +112,7 @@
       const retry = Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? Math.min(retryAfterMs, o.maxBackoff) : null;
       if (outcome === 'ok') {
         this.failures = 0;
+        this.errors = 0;
         if (++this.okStreak >= o.streak) {
           this.okStreak = 0;
           this.interval = Math.max(o.minInterval, this.interval - o.stepDown);
@@ -124,7 +127,8 @@
         this.pausedUntil = Math.max(this.pausedUntil, now + pause);
       } else if (outcome === 'error') {
         this.okStreak = 0;
-        this.pausedUntil = Math.max(this.pausedUntil, now + o.errorPause);
+        const pause = Math.min(o.maxErrorPause, o.errorPause * 2 ** this.errors++);
+        this.pausedUntil = Math.max(this.pausedUntil, now + pause);
       }
       this.schedule();
       return this.status();
@@ -188,6 +192,14 @@
     }
   }
 
+  // What a failed response means: the outcome to report, and whether the same request is
+  // worth repeating. Other 4xx answers (expired session, removed endpoint) won't change.
+  function classifyFailure(status, { challenged = false, json = false } = {}) {
+    if (challenged || (status === 403 && !json)) return { outcome: 'challenge', retry: true };
+    if (status === 429 || status === 403) return { outcome: 'limited', retry: true };
+    return { outcome: 'error', retry: status === 408 || status >= 500 };
+  }
+
   // Retry-After is either delta-seconds or an HTTP date.
   function parseRetryAfter(value, now = Date.now()) {
     if (!value) return null;
@@ -197,6 +209,6 @@
     return Number.isFinite(t) ? Math.max(0, t - now) : null;
   }
 
-  V.limiter = { Limiter, DEFAULTS, parseRetryAfter };
+  V.limiter = { Limiter, DEFAULTS, classifyFailure, parseRetryAfter };
   if (typeof module === 'object' && module.exports) module.exports = V.limiter;
 })(globalThis);

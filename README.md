@@ -18,7 +18,7 @@ Filtered listings can be **hidden** or **dimmed**. Dimmed cards get a label with
 ```sh
 npm install
 npm run start:chrome    # or: npm run start:firefox
-npm test                # unit tests for src/lib
+npm test                # unit tests for src/lib; CI runs these and lint
 npm run lint
 npm run build           # zip in dist/
 ```
@@ -31,19 +31,19 @@ You can also load it by hand. In Chrome, open `chrome://extensions`, enable Deve
 - `src/content.js` adds the chip and panel by cloning a native filter chip. It looks up each seller once and caches the result.
   - Every seller on the current page is checked, so listings don't vanish while you scroll. Cards within about one screen of the viewport go first.
   - When the page is done, it fetches the next results page (the pagination link's HTML, one request) and looks up its sellers ahead of time. In testing, about 80% of page 2's sellers were already known when it opened. The rest differ because Vinted reshuffles results slightly.
-  - Lookups that nothing needs any more (filters changed, user paginated away) are dropped. Lookups that keep failing are skipped for 10 minutes so they can't stall the rest.
+  - Lookups that nothing needs any more (filters changed, user paginated away) are dropped. Lookups that keep failing are skipped for 10 minutes so they can't stall the rest. Errors that a retry can't fix, such as an expired session, are not retried.
   - Listings whose seller could not be checked stay visible, and the panel shows how many there are. If that number stays high, Vinted has probably changed its API or page structure.
   - A cached seller counts as up to date for 24 hours and is kept for 30 days. After the first day the old verdict is still used right away. It is refreshed when nothing else is waiting, or not at all if a new lookup can't change it (a seller who had enough reviews last week still does). "Last seen" is the exception: an old profile can't show that a seller is inactive, so those are looked up again first.
   - If account age is the only seller filter, sellers whose ID already proves they are old enough are not looked up.
   - Each seller has its own storage key. Lookups are saved every few seconds and picked up by the other open tabs.
   - Hidden tabs pause and give their turn to visible tabs.
   - "Recent reviews" asks for only written reviews (`by=user`, 10 per request). It is skipped for sellers with 10 reviews or fewer, where the lifetime rating is used instead, and only fetched again when the seller's review count changes.
-- `src/background.js` runs one shared limiter (`lib/limiter.js`) for all Vinted tabs, so more tabs don't mean more traffic. Tabs ask it for a slot before each API call and report the outcome. The first 20 on-screen lookups in a minute go out as a burst, 250 ms apart, and later ones at 1 per second. Off-screen and next-page work runs at half that rate. All of it together stays at or below 28 requests in any minute, because in live tests Vinted refused the 31st request within a minute. There is no burst while recovering from a 429. On a 429 it doubles the interval and pauses, using `Retry-After` when Vinted sends it (in testing it was 60 s). A Cloudflare challenge pauses it for at least 2 minutes. The requests themselves are still made from the tab so they carry the site's cookies. The background script also hashes listing photos: Vinted's image CDN sends no CORS headers, so only the extension context can read pixels.
+- `src/background.js` runs one shared limiter (`lib/limiter.js`) for all Vinted tabs, so more tabs don't mean more traffic. Tabs ask it for a slot before each API call and report the outcome. The first 20 on-screen lookups in a minute go out as a burst, 250 ms apart, and later ones at 1 per second. Off-screen and next-page work runs at half that rate. All of it together stays at or below 28 requests in any minute, because in live tests Vinted refused the 31st request within a minute. There is no burst while recovering from a 429. On a 429 it doubles the interval and pauses, using `Retry-After` when Vinted sends it (in testing it was 60 s). A Cloudflare challenge pauses it for at least 2 minutes. Other errors pause it for 5 seconds, doubling up to a minute until something succeeds. The requests themselves are still made from the tab so they carry the site's cookies. The background script also hashes listing photos: Vinted's image CDN sends no CORS headers, so only the extension context can read pixels.
 - `src/lib/` contains pure modules (extract, filters, age, cache, dhash, queue, limiter, i18n) with no browser dependencies.
 
 ### Account age
 
-Vinted does not expose a creation date. User IDs are allocated in increasing order, so `lib/age.js` maps the ID to a date by interpolating between sampled anchors. Anchors are dated by the earliest proof that the account existed. Every looked-up profile also tightens the estimate. Estimates are upper bounds, so they err toward "younger". Around late 2025 new IDs jumped from about 3.1e8 to about 3.1e9, and the table accounts for that. Expect the estimate to be off by a few weeks, and refresh the table if Vinted changes how it allocates IDs.
+Vinted does not expose a creation date. User IDs are allocated in increasing order, so `lib/age.js` maps the ID to a date by interpolating between sampled anchors. Anchors are dated by the earliest proof that the account existed. Every looked-up profile also tightens the estimate. Estimates are upper bounds, so they err toward "younger". In December 2025 new IDs jumped from about 317 million to about 3.12 billion, and the table has anchors on both sides. Expect the estimate to be off by a few weeks, and refresh the table if Vinted changes how it allocates IDs.
 
 ## Limitations
 
