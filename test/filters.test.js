@@ -6,7 +6,7 @@ const filters = require('../vinter/src/lib/filters.js');
 const DAY = 86400000;
 const NOW = Date.parse('2026-12-01T00:00:00Z');
 const settings = (over) => ({ ...filters.DEFAULTS, ...over });
-const seller = (over) => ({ id: 1, reviews: 50, rating: 4.8, lastSeen: NOW, evidence: null, fetchedAt: NOW, ...over });
+const seller = (over) => ({ id: 1, reviews: 50, rating: 4.8, lastSeen: NOW, country: 'IT', evidence: null, fetchedAt: NOW, ...over });
 const reasonKeys = (s, over, opts) =>
   filters.evaluate(s, settings(over), { now: NOW, ...opts }).reasons.map((r) => r.key);
 
@@ -16,6 +16,21 @@ test('sanitize keeps valid options and replaces everything else with defaults', 
     filters.sanitize({ minReviews: 10, minRating: 3.14, mode: 'explode', flagReusedPhotos: 'yes', extra: 1 }),
     settings({ minReviews: 10 })
   );
+});
+
+test('sanitize keeps known countries once each, in a fixed order', () => {
+  const countries = (raw) => filters.sanitize({ countries: raw }).countries;
+  assert.deepEqual(countries(['IT', 'FR', 'IT', 'XX', 5]), ['FR', 'IT']);
+  for (const bad of [undefined, null, 'IT', {}, ['it']]) assert.deepEqual(countries(bad), [], JSON.stringify(bad));
+});
+
+test('every site in the manifest has a selectable country', () => {
+  const { content_scripts: scripts } = require('../vinter/manifest.json');
+  const sites = scripts[0].matches.map((m) => filters.siteCountry(new URL(m.replace('*', '')).hostname));
+  assert.deepEqual(sites.sort(), [...filters.COUNTRIES].sort());
+  assert.equal(filters.siteCountry('www.vinted.co.uk'), 'GB');
+  assert.equal(filters.siteCountry('www.vinted.com'), 'US');
+  assert.equal(filters.siteCountry('localhost'), null);
 });
 
 test('every default is an offered option', () => {
@@ -33,15 +48,21 @@ test('activeCount, isActive and needsSeller agree on which filters are on', () =
     assert.equal(filters.needsSeller(s), true, key);
     assert.equal(filters.activeCount(s), 1, key);
   }
+  const countries = settings({ countries: ['FR', 'IT'] });
+  assert.equal(filters.needsSeller(countries), true);
+  assert.equal(filters.activeCount(countries), 1);
 });
 
 test('normalizeUser converts reputation to stars and tolerates empty fields', () => {
-  const user = { id: 7, feedback_count: 12, feedback_reputation: 0.95, last_loged_on_ts: '2026-11-30T00:00:00Z' };
+  const user = { id: 7, feedback_count: 12, feedback_reputation: 0.95, last_loged_on_ts: '2026-11-30T00:00:00Z', country_code: 'IT' };
   assert.deepEqual(filters.normalizeUser(user, 123, NOW), {
-    id: 7, reviews: 12, rating: 4.8, lastSeen: NOW - DAY, evidence: 123, fetchedAt: NOW,
+    id: 7, reviews: 12, rating: 4.8, lastSeen: NOW - DAY, country: 'IT', evidence: 123, fetchedAt: NOW,
   });
   const empty = filters.normalizeUser({ id: 7, feedback_count: null }, null, NOW);
-  assert.deepEqual([empty.reviews, empty.rating, empty.lastSeen], [0, null, null]);
+  assert.deepEqual([empty.reviews, empty.rating, empty.lastSeen, empty.country], [0, null, null, null]);
+  const country = (over) => filters.normalizeUser({ id: 7, ...over }, null, NOW).country;
+  assert.equal(country({ country_code: 'UK', country_iso_code: 'GB' }), 'GB', 'the ISO code wins');
+  assert.equal(country({ country_code: 18 }), null);
 });
 
 test('userFromPayload accepts a user and rejects a changed response shape', () => {
@@ -62,6 +83,23 @@ test('evaluate applies each threshold at its boundary', () => {
   assert.deepEqual(reasonKeys(seller(), { minAgeDays: 90 }, { ageDays: 90 }), []);
   assert.deepEqual(reasonKeys(seller({ lastSeen: NOW - 8 * DAY }), { maxInactiveDays: 7 }), ['rInactive']);
   assert.deepEqual(reasonKeys(seller({ lastSeen: NOW - 7 * DAY }), { maxInactiveDays: 7 }), []);
+});
+
+test('evaluate shows only the chosen countries', () => {
+  const over = { countries: ['FR', 'IT'] };
+  assert.deepEqual(reasonKeys(seller(), over), []);
+  assert.deepEqual(reasonKeys(seller({ country: 'DE' }), over), ['rCountry']);
+  assert.deepEqual(reasonKeys(seller({ country: 'AU' }), over), ['rCountry'], 'a country without a site');
+  assert.deepEqual(reasonKeys(seller({ country: 'DE' }), {}), []);
+  assert.equal(filters.evaluate(seller({ country: 'DE' }), settings({ ...over, minRecentRating: 4 })).needsRecent, false);
+});
+
+test('a seller without a country is shown and reported as unchecked', () => {
+  const unknown = seller({ country: null });
+  assert.deepEqual(reasonKeys(unknown, { countries: ['IT'] }), []);
+  assert.equal(filters.lacksCountry(unknown, settings({ countries: ['IT'] })), true);
+  assert.equal(filters.lacksCountry(unknown, settings()), false);
+  assert.equal(filters.lacksCountry(seller(), settings({ countries: ['IT'] })), false);
 });
 
 test('evaluate does not filter on data it does not have', () => {
@@ -104,6 +142,7 @@ test('passesOnId only when account age is the sole seller filter and already met
   for (const key of ['minReviews', 'minRating', 'maxInactiveDays', 'minRecentRating']) {
     assert.equal(pass({ minAgeDays: 90, [key]: filters.OPTIONS[key][1] }, 9999), false, key);
   }
+  assert.equal(pass({ minAgeDays: 90, countries: ['IT'] }, 9999), false);
 });
 
 const stale = (s, over, opts) => {
@@ -117,6 +156,13 @@ test('evaluateStale needs no refresh when a new lookup cannot change the verdict
   assert.deepEqual(stale(seller(), { minAgeDays: 90 }, { ageDays: 100 }), ['', 'none']);
   assert.deepEqual(stale(seller(), { minAgeDays: 90 }, { ageDays: 10 }), ['rAge', 'none']);
   assert.deepEqual(stale(seller({ reviews: 1 }), { minReviews: 10, minAgeDays: 90 }, { ageDays: 10 }), ['rReviews,rAge', 'none']);
+});
+
+test('evaluateStale trusts an old country, but looks again if there was none', () => {
+  const over = { countries: ['IT'] };
+  assert.deepEqual(stale(seller(), over), ['', 'none']);
+  assert.deepEqual(stale(seller({ country: 'DE' }), over), ['rCountry', 'none']);
+  assert.deepEqual(stale(seller({ country: null }), over), ['', 'later']);
 });
 
 test('evaluateStale uses verdicts that may have changed, but asks for a refresh', () => {

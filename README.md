@@ -4,7 +4,8 @@ A small open-source browser extension (Chrome and Firefox, Manifest V3) that add
 
 | Filter | Source |
 | --- | --- |
-| Minimum reviews (0 = "no reviews" filter) | `feedback_count` from `/api/v2/users/{id}` |
+| Seller country (pick one or more) | `country_iso_code` from `/api/v2/users/{id}` |
+| Minimum reviews (0 = "no reviews" filter) | `feedback_count` |
 | Minimum rating | `feedback_reputation` (0–1, shown as 0–5 stars) |
 | Minimum account age | estimated from the user ID (see below) |
 | Last seen | `last_loged_on_ts` |
@@ -33,7 +34,7 @@ You can also load it by hand. In Chrome, open `chrome://extensions`, enable Deve
   - When the page is done, it fetches the next results page (the pagination link's HTML, one request) and looks up its sellers ahead of time. In testing, about 80% of page 2's sellers were already known when it opened. The rest differ because Vinted reshuffles results slightly.
   - Lookups that nothing needs any more (filters changed, user paginated away) are dropped. Lookups that keep failing are skipped for 10 minutes so they can't stall the rest. Errors that a retry can't fix, such as an expired session, are not retried.
   - Listings whose seller could not be checked stay visible, and the panel shows how many there are. If that number stays high, Vinted has probably changed its API or page structure.
-  - A cached seller counts as up to date for 24 hours and is kept for 30 days. After the first day the old verdict is still used right away. It is refreshed when nothing else is waiting, or not at all if a new lookup can't change it (a seller who had enough reviews last week still does). "Last seen" is the exception: an old profile can't show that a seller is inactive, so those are looked up again first.
+  - A cached seller counts as up to date for 24 hours and is kept for 30 days. After the first day the old verdict is still used right away. It is refreshed when nothing else is waiting, or not at all if a new lookup can't change it (a seller who had enough reviews last week still does, and countries hardly ever change). "Last seen" is the exception: an old profile can't show that a seller is inactive, so those are looked up again first.
   - If account age is the only seller filter, sellers whose ID already proves they are old enough are not looked up.
   - Each seller has its own storage key. Lookups are saved every few seconds and picked up by the other open tabs.
   - Hidden tabs pause and give their turn to visible tabs.
@@ -48,6 +49,7 @@ Vinted does not expose a creation date. User IDs are allocated in increasing ord
 ## Limitations
 
 - Account age is an estimate.
+- Vinted's search has no country option and its results don't say where a seller is, so the country filter checks sellers one by one like the other filters. Listings stay visible until their seller is checked. It uses the country on the seller's profile, which says nothing about the actual shipping price.
 - The first time a seller is seen it usually costs one request (two with "Recent reviews" for sellers with more than 10 reviews). The first 20 sellers on screen are decided within about 5 seconds. A whole fresh page of about 95 sellers takes around 3.5 minutes, and the next page about as long again in the background. Scrolling quickly through new listings can use up the minute's 28 requests, and then the rest wait. Repeat sellers come from the cache.
 - Preparing the next page downloads its HTML once (about 3.5 MB).
 - Reused-photo detection only compares listings you have loaded in this tab. Treat matches as a hint: popular items share stock photos.

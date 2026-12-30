@@ -3,7 +3,7 @@
   "name": "Vinter – seller filters for Vinted",
   "short_name": "Vinter",
   "version": "0.1.0",
-  "description": "Adds seller filters to Vinted search: minimum reviews, rating, account age, activity and reused photos.",
+  "description": "Adds seller filters to Vinted search: country, minimum reviews, rating, account age, activity and reused photos.",
   "homepage_url": "https://github.com/Siriusss8/vinter",
   "icons": {
     "16": "icons/icon-16.png",

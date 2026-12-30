@@ -501,6 +501,7 @@
 
   function reasonLabel(r) {
     switch (r.key) {
+      case 'rCountry': return i18n.formatCountry(r.vars.country, lang);
       case 'rReviews': return r.vars.n === 1 ? t('rReviewsOne') : t('rReviews', { n: r.vars.n });
       case 'rRating': return t('rRating', { x: i18n.formatRating(r.vars.rating, lang) });
       case 'rAge': return t('rAge', { x: i18n.formatDuration(r.vars.days, lang) });
@@ -544,7 +545,8 @@
       const result = wantSellerWork(sellerId, near ? WORK.near : WORK.page, s);
       if (result) reasons.push(...result.reasons);
       const failed = result ? result.needsRecent && gaveUp(`f${sellerId}`) : !sellerFresh(sellerId) && gaveUp(`u${sellerId}`);
-      if (failed) state.uncheckedCount++;
+      const noCountry = result && !result.reasons.length && filters.lacksCountry(state.sellers.get(sellerId), s);
+      if (failed || noCountry) state.uncheckedCount++;
     }
     if (s.flagReusedPhotos) {
       const img = card.querySelector('img[data-testid$="--image--img"]');
@@ -596,6 +598,7 @@
   };
 
   const ROWS = [
+    ['countries', 'countriesTitle', 'countriesDesc'],
     ['minReviews', 'reviewsTitle', 'reviewsDesc'],
     ['minRating', 'ratingTitle', 'ratingDesc'],
     ['minAgeDays', 'ageTitle', 'ageDesc'],
@@ -634,11 +637,57 @@
     return container ? { container, before, template: wrapperOf(template) } : null;
   }
 
+  // Every country Vinted has a site for: this site's own first, the rest by name.
+  function countryChoices() {
+    const own = filters.siteCountry(location.hostname);
+    return filters.COUNTRIES.map((code) => ({ code, name: i18n.formatCountry(code, lang) })).sort(
+      (a, b) => (b.code === own) - (a.code === own) || a.name.localeCompare(b.name, lang)
+    );
+  }
+
+  function countriesText(countries) {
+    if (!countries.length) return t('any');
+    if (countries.length === 1) return i18n.formatCountry(countries[0], lang);
+    return t('countriesCount', { n: countries.length });
+  }
+
+  // A button showing the selection, and the list of countries it expands.
+  function buildCountryPicker(titleId, descId) {
+    const list = el('div', { class: 'vinter-countries', id: 'vinter-countries-list', role: 'group', 'aria-labelledby': titleId, hidden: true });
+    for (const { code, name } of countryChoices()) {
+      const input = el('input', { type: 'checkbox', value: code });
+      input.checked = state.settings.countries.includes(code);
+      input.addEventListener('change', () => {
+        const others = state.settings.countries.filter((c) => c !== code);
+        saveSettings({ ...state.settings, countries: input.checked ? [...others, code] : others });
+      });
+      list.append(el('label', { class: 'vinter-country' }, [input, el('span', { text: name })]));
+    }
+    const button = el('button', {
+      type: 'button',
+      class: 'vinter-select',
+      id: 'vinter-countries',
+      'aria-labelledby': `${titleId} vinter-countries`,
+      'aria-describedby': descId,
+      'aria-expanded': 'false',
+      'aria-controls': list.id,
+      text: countriesText(state.settings.countries),
+    });
+    button.addEventListener('click', () => {
+      list.hidden = !list.hidden;
+      button.setAttribute('aria-expanded', String(!list.hidden));
+    });
+    return { button, list };
+  }
+
   function buildRow(key, titleKey, descKey) {
     const titleId = `vinter-${key}-title`;
     const descId = descKey ? `vinter-${key}-desc` : null;
     let control;
-    if (key === 'flagReusedPhotos') {
+    let below = null;
+    if (key === 'countries') {
+      ({ button: control, list: below } = buildCountryPicker(titleId, descId));
+    } else if (key === 'flagReusedPhotos') {
       const input = el('input', {
         type: 'checkbox',
         id: `vinter-${key}`,
@@ -680,6 +729,7 @@
         ]),
         el('div', { class: 'web_ui__Cell__suffix' }, [control]),
       ]),
+      below,
     ]);
   }
 
@@ -722,7 +772,12 @@
     if (!ui.panel) return;
     for (const [key] of ROWS) {
       const control = ui.panel.querySelector(`#vinter-${key}`);
-      if (control.type === 'checkbox') control.checked = state.settings[key];
+      if (key === 'countries') {
+        control.textContent = countriesText(state.settings.countries);
+        for (const input of ui.panel.querySelectorAll('.vinter-country input')) {
+          input.checked = state.settings.countries.includes(input.value);
+        }
+      } else if (control.type === 'checkbox') control.checked = state.settings[key];
       else control.value = String(state.settings[key]);
     }
   }
@@ -769,7 +824,7 @@
       const overflow = rect.right - (document.documentElement.clientWidth - 8);
       if (overflow > 0) ui.panel.style.left = `${-Math.min(overflow, rect.left - 8)}px`;
       updateStatus();
-      const first = ui.panel.querySelector('select, input');
+      const first = ui.panel.querySelector('.vinter-select');
       if (first) first.focus({ preventScroll: true });
     } else if (restoreFocus) {
       ui.chip.focus({ preventScroll: true });

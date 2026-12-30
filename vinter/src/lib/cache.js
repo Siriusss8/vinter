@@ -16,7 +16,9 @@
   const storageKey = (id) => PREFIX + id;
 
   // Entries are normalized sellers (see filters.js) or { id, missing: true, fetchedAt }.
-  const youngerThan = (s, ttl, now) => Boolean(s && s.id) && now - s.fetchedAt < (s.missing ? MISSING_TTL : ttl);
+  // Sellers saved before countries were recorded don't count, so they are looked up again.
+  const isComplete = (s) => Boolean(s && s.id) && (s.missing || 'country' in s);
+  const youngerThan = (s, ttl, now) => isComplete(s) && now - s.fetchedAt < (s.missing ? MISSING_TTL : ttl);
   const isFresh = (s, now = Date.now()) => youngerThan(s, SELLER_TTL, now);
   const isUsable = (s, now = Date.now()) => youngerThan(s, KEEP_TTL, now);
 

@@ -5,7 +5,7 @@ const cache = require('../vinter/src/lib/cache.js');
 const { SELLER_TTL, KEEP_TTL, MISSING_TTL, MAX_SELLERS, storageKey, isFresh, isUsable, merge, readAll } = cache;
 
 const NOW = 1_800_000_000_000;
-const seller = (id, age = 0, over = {}) => ({ id, reviews: 20, fetchedAt: NOW - age, ...over });
+const seller = (id, age = 0, over = {}) => ({ id, reviews: 20, country: 'IT', fetchedAt: NOW - age, ...over });
 const dump = (...sellers) => Object.fromEntries(sellers.map((s) => [storageKey(s.id), s]));
 const ids = (list) => list.map((s) => s.id);
 
@@ -21,6 +21,12 @@ test('missing sellers expire early and are never used out of date', () => {
   const missing = (age) => seller(1, age, { missing: true });
   assert.equal(isFresh(missing(MISSING_TTL - 1), NOW), true);
   assert.equal(isUsable(missing(MISSING_TTL), NOW), false);
+});
+
+test('sellers saved without a country are looked up again', () => {
+  const { country, ...old } = seller(1);
+  assert.deepEqual([isFresh(old, NOW), isUsable(old, NOW)], [false, false]);
+  assert.equal(isFresh(seller(1, 0, { country: null }), NOW), true, 'Vinted gave none');
 });
 
 test('merge returns my own copy when the other adds nothing', () => {

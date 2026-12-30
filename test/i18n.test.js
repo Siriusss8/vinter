@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { STRINGS, detectLang, translator, formatDuration, formatRating } = require('../vinter/src/lib/i18n.js');
+const { STRINGS, detectLang, translator, formatDuration, formatRating, formatCountry } = require('../vinter/src/lib/i18n.js');
 
 const placeholders = (s) => (s.match(/\{\w+\}/g) || []).sort();
 
@@ -32,6 +32,12 @@ test('durations pick a sensible unit and never show zero', () => {
   assert.equal(formatDuration(29, 'en'), '29 days');
   assert.equal(formatDuration(90, 'en'), '3 months');
   assert.equal(formatDuration(730, 'en'), '2 years');
+});
+
+test('countries are named in the page language', () => {
+  assert.equal(formatCountry('DE', 'en'), 'Germany');
+  assert.equal(formatCountry('DE', 'it'), 'Germania');
+  assert.equal(formatCountry('not a code', 'en'), 'not a code');
 });
 
 test('ratings use the locale decimal separator', () => {

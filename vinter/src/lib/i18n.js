@@ -10,6 +10,9 @@
       any: 'Any',
       atLeast: 'At least {x}',
       within: 'Within {x}',
+      countriesTitle: 'Seller country',
+      countriesDesc: 'Show only sellers from the countries you pick.',
+      countriesCount: '{n} selected',
       reviewsTitle: 'Minimum reviews',
       reviewsDesc: 'Hide sellers with fewer reviews.',
       ratingTitle: 'Minimum rating',
@@ -47,6 +50,9 @@
       any: 'Qualsiasi',
       atLeast: 'Almeno {x}',
       within: 'Entro {x}',
+      countriesTitle: 'Paese del venditore',
+      countriesDesc: 'Mostra solo i venditori dei paesi scelti.',
+      countriesCount: '{n} selezionati',
       reviewsTitle: 'Recensioni minime',
       reviewsDesc: 'Nascondi i venditori con meno recensioni.',
       ratingTitle: 'Valutazione minima',
@@ -84,6 +90,9 @@
       any: 'Tous',
       atLeast: 'Au moins {x}',
       within: 'Moins de {x}',
+      countriesTitle: 'Pays du vendeur',
+      countriesDesc: 'Afficher uniquement les vendeurs des pays choisis.',
+      countriesCount: '{n} sélectionnés',
       reviewsTitle: "Nombre d'avis minimum",
       reviewsDesc: "Masquer les vendeurs ayant moins d'avis.",
       ratingTitle: 'Note minimale',
@@ -121,6 +130,9 @@
       any: 'Alle',
       atLeast: 'Mindestens {x}',
       within: 'Innerhalb von {x}',
+      countriesTitle: 'Land des Verkäufers',
+      countriesDesc: 'Nur Verkäufer aus den gewählten Ländern anzeigen.',
+      countriesCount: '{n} ausgewählt',
       reviewsTitle: 'Mindestanzahl Bewertungen',
       reviewsDesc: 'Verkäufer mit weniger Bewertungen ausblenden.',
       ratingTitle: 'Mindestbewertung',
@@ -158,6 +170,9 @@
       any: 'Cualquiera',
       atLeast: 'Al menos {x}',
       within: 'Menos de {x}',
+      countriesTitle: 'País del vendedor',
+      countriesDesc: 'Muestra solo vendedores de los países elegidos.',
+      countriesCount: '{n} seleccionados',
       reviewsTitle: 'Valoraciones mínimas',
       reviewsDesc: 'Oculta vendedores con menos valoraciones.',
       ratingTitle: 'Puntuación mínima',
@@ -227,6 +242,16 @@
     }
   }
 
-  V.i18n = { STRINGS, detectLang, translator, formatDuration, formatRating };
+  const regionNames = new Map(); // lang -> Intl.DisplayNames
+  function formatCountry(code, lang) {
+    try {
+      if (!regionNames.has(lang)) regionNames.set(lang, new Intl.DisplayNames(lang, { type: 'region' }));
+      return regionNames.get(lang).of(code) || code;
+    } catch {
+      return code;
+    }
+  }
+
+  V.i18n = { STRINGS, detectLang, translator, formatDuration, formatRating, formatCountry };
   if (typeof module === 'object' && module.exports) module.exports = V.i18n;
 })(globalThis);
