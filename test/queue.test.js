@@ -79,7 +79,15 @@ test('the best job is chosen after the slot is acquired', async () => {
   assert.deepEqual(order, ['high', 'low']);
 });
 
-test('a failing acquire falls back to the local floor', async () => {
-  const q = makeQueue({ acquire: async () => { throw new Error('worker gone'); } });
-  assert.equal(await q.add('a', async () => 'ran'), 'ran');
+const startTimes = async (options) => {
+  const q = makeQueue({ minInterval: 60, ...options });
+  const times = [];
+  await Promise.all(['a', 'b', 'c'].map((key) => q.add(key, async () => times.push(Date.now()))));
+  return times[2] - times[0];
+};
+
+test('the local interval applies without a gate or when it fails, but not on top of it', async () => {
+  assert.ok((await startTimes()) >= 110);
+  assert.ok((await startTimes({ acquire: async () => { throw new Error('worker gone'); } })) >= 110);
+  assert.ok((await startTimes({ acquire: async () => {} })) < 60);
 });

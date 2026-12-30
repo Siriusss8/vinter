@@ -1,6 +1,6 @@
 // Serial request queue with priorities, de-duplication, cancellation and retries.
 // Pacing comes from an optional async `acquire()` gate (the cross-tab limiter in the
-// background worker) plus a local minimum interval used as a safety floor.
+// background worker). Without a gate, or when it fails, a local minimum interval applies.
 (function (root) {
   'use strict';
   const V = (root.Vinter = root.Vinter || {});
@@ -104,17 +104,17 @@
       this.running = true;
       try {
         while (!this.suspended && this.next()) {
-          const wait = this.lastStart + this.minInterval - Date.now();
-          if (wait > 0) {
-            await sleep(wait);
-            continue;
-          }
+          let gated = false;
           if (this.acquire) {
             try {
               await this.acquire(this.next());
-            } catch {
-              await sleep(this.minInterval); // limiter unavailable: fall back to the local floor
-            }
+              gated = true;
+            } catch { /* limiter unavailable: fall back to the local interval */ }
+          }
+          const wait = gated ? 0 : this.lastStart + this.minInterval - Date.now();
+          if (wait > 0) {
+            await sleep(wait);
+            continue;
           }
           // Priorities, cancellations or visibility may have changed while waiting.
           const job = this.suspended ? null : this.next();

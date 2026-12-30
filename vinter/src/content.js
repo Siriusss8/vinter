@@ -6,8 +6,8 @@
   const ext = globalThis.chrome;
 
   const PERSIST_INTERVAL = 5000;
-  // Pacing is decided by the shared limiter in the background worker; this is only a
-  // per-tab floor in case the worker is unreachable.
+  // Pacing is decided by the shared limiter in the background worker; this only applies
+  // if asking it for a slot fails.
   const LOCAL_FLOOR = 1000;
   // Every card on the page is checked; cards within one screen of the viewport go first.
   const NEAR_MARGIN = '100% 0px';
@@ -71,6 +71,8 @@
 
   // Wait for a slot from the background limiter. If the worker restarts mid-wait the
   // message fails; asking again wakes it and its restored state keeps any pause.
+  // Once the extension is updated or removed this script is cut off from the limiter and
+  // from storage, so it stops making requests until the page is reloaded.
   async function acquireSlot(job) {
     for (;;) {
       if (requests.suspended) return; // tab hidden: queue will not run anything
@@ -78,8 +80,8 @@
         const res = await ext.runtime.sendMessage({ type: 'vinter:slot', priority: job ? job.priority : 1 });
         if (res && Number.isFinite(res.pausedUntil)) state.pausedUntil = res.pausedUntil;
         if (res && res.granted) return;
-      } catch (err) {
-        if (!extensionAlive()) throw err; // extension reloaded: fall back to local floor
+      } catch {
+        if (!extensionAlive()) return requests.suspend();
       }
       await sleep(1000);
     }

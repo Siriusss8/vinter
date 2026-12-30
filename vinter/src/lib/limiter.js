@@ -2,7 +2,9 @@
 // from any tab needs a slot from here, so opening more tabs does not multiply traffic.
 //
 // Pacing is AIMD: the interval shrinks slowly while requests succeed and doubles on
-// rate limiting, with a pause honoring Retry-After when Vinted sends one.
+// rate limiting, with a pause honoring Retry-After when Vinted sends one. On top of that,
+// the first on-screen requests go out as a burst, and a hard cap on requests in any
+// minute makes later work wait to compensate.
 (function (root) {
   'use strict';
   const V = (root.Vinter = root.Vinter || {});
@@ -21,6 +23,14 @@
     // about a minute, while on-screen cards still deserve the faster rate.
     backgroundFrom: 2,
     backgroundFactor: 2,
+    // The first `burst` on-screen requests within `window` are only burstInterval apart,
+    // so a new page is decided quickly. No burst while recovering from a 429.
+    burst: 20,
+    burstInterval: 250,
+    // Two live tests in December 2026 with different spacing were both refused at exactly
+    // the 31st request within a minute, so stay below 30 in any minute.
+    window: 60000,
+    maxPerWindow: 28,
     baseBackoff: 10000,
     maxBackoff: 300000,
     challengePause: 120000, // Cloudflare challenge: the user has to browse normally to clear it
@@ -36,6 +46,7 @@
       this.failures = 0;
       this.okStreak = 0;
       this.lastGrant = 0;
+      this.grants = []; // { at, near } within the last `window`, oldest first
       this.waiters = []; // { tabId, priority, active, seq, resolve }
       this.seq = 0;
       this.timer = null;
@@ -58,9 +69,25 @@
       this.schedule();
     }
 
+    isNear(w) {
+      return w.priority < this.o.backgroundFrom;
+    }
+
     gapFor(w) {
       const o = this.o;
-      return w.priority >= o.backgroundFrom ? this.interval * o.backgroundFactor : this.interval;
+      if (!this.isNear(w)) return this.interval * o.backgroundFactor;
+      const recovering = this.interval > o.minInterval;
+      const burstLeft = this.grants.filter((g) => g.near).length < o.burst;
+      return burstLeft && !recovering ? o.burstInterval : this.interval;
+    }
+
+    // Earliest time the waiter may be granted a slot.
+    readyAt(w) {
+      const { window, maxPerWindow } = this.o;
+      this.grants = this.grants.filter((g) => g.at > this.now() - window);
+      const over = this.grants.length - maxPerWindow;
+      const capUntil = over >= 0 ? this.grants[over].at + window : 0;
+      return Math.max(this.lastGrant + this.gapFor(w), this.pausedUntil, capUntil);
     }
 
     withdraw(tabId) {
@@ -125,23 +152,25 @@
     schedule() {
       if (this.timer || !this.waiters.length) return;
       const first = this.waiters[this.pick()];
-      const wait = Math.max(0, this.lastGrant + this.gapFor(first) - this.now(), this.pausedUntil - this.now());
+      const wait = Math.max(0, this.readyAt(first) - this.now());
       this.timer = setTimeout(() => {
         this.timer = null;
         const i = this.pick();
         if (i < 0) return;
         const w = this.waiters[i];
         // Pause extended, or the best waiter changed to one that must wait longer.
-        if (this.now() < this.pausedUntil || this.now() < this.lastGrant + this.gapFor(w)) return this.schedule();
+        if (this.now() < this.readyAt(w)) return this.schedule();
         this.waiters.splice(i, 1);
         this.lastGrant = this.now();
+        this.grants.push({ at: this.lastGrant, near: this.isNear(w) });
         w.resolve({ granted: true, ...this.status() });
         this.schedule();
       }, wait);
     }
 
     snapshot() {
-      return { interval: this.interval, pausedUntil: this.pausedUntil, failures: this.failures, lastGrant: this.lastGrant };
+      const { interval, pausedUntil, failures, lastGrant, grants } = this;
+      return { interval, pausedUntil, failures, lastGrant, grants };
     }
 
     restore(s) {
@@ -151,6 +180,11 @@
       if (Number.isFinite(s.pausedUntil)) this.pausedUntil = Math.min(s.pausedUntil, this.now() + o.maxBackoff);
       if (Number.isFinite(s.failures)) this.failures = Math.max(0, Math.min(20, s.failures));
       if (Number.isFinite(s.lastGrant)) this.lastGrant = Math.min(s.lastGrant, this.now());
+      if (Array.isArray(s.grants)) {
+        this.grants = s.grants
+          .filter((g) => g && Number.isFinite(g.at) && g.at <= this.now())
+          .map((g) => ({ at: g.at, near: g.near === true }));
+      }
     }
   }
 

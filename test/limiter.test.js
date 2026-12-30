@@ -24,17 +24,61 @@ function setup(t) {
   };
 }
 
-test('grants are spaced by the interval, and background work by twice that', async (t) => {
-  const { ask, tick, log } = setup(t);
-  ask(1, 0);
-  await tick(100);
-  ask(1, 0);
-  await tick(2000);
-  ask(1, DEFAULTS.backgroundFrom);
-  await tick(3000);
-  const at = log.map(([, ms]) => ms);
-  assert.ok(at[1] - at[0] >= 1000, `${at}`);
-  assert.ok(at[2] - at[1] >= 2000, `${at}`);
+const { backgroundFrom, burst, burstInterval, maxPerWindow, window: WINDOW } = DEFAULTS;
+const gaps = (times) => times.slice(1).map((ms, i) => ms - times[i]);
+const mostInWindow = (times) => Math.max(...times.map((a) => times.filter((b) => b >= a && b < a + WINDOW).length));
+
+// Like a tab's queue: asks for the next slot as soon as it gets one. Returns grant times.
+async function drain({ limiter, tick }, priorities, ms) {
+  const times = [];
+  (async () => {
+    for (const p of priorities) {
+      await limiter.request(1, p);
+      times.push(Date.now() - START);
+    }
+  })();
+  await tick(ms);
+  return times;
+}
+const jobs = (near, background) => [...Array(near).fill(0), ...Array(background).fill(backgroundFrom)];
+
+test('the first on-screen requests go out as a burst, then at the normal interval', async (t) => {
+  const times = await drain(setup(t), jobs(burst + 3, 0), 15000);
+  assert.equal(times.length, burst + 3);
+  assert.ok(gaps(times.slice(0, burst)).every((g) => g >= burstInterval && g < burstInterval + 100), `${times}`);
+  assert.ok(gaps(times.slice(burst - 1)).every((g) => g >= 1000), `${times}`);
+});
+
+test('background work never bursts', async (t) => {
+  const times = await drain(setup(t), jobs(0, 5), 12000);
+  assert.equal(times.length, 5);
+  assert.ok(gaps(times).every((g) => g >= 2000), `${times}`);
+});
+
+test('no minute exceeds the cap, whatever the mix', async (t) => {
+  const page = await drain(setup(t), jobs(20, 75), 210000);
+  assert.equal(page.length, 95, 'a whole page finishes in 3.5 minutes');
+  assert.equal(mostInWindow(page), maxPerWindow);
+  t.mock.timers.reset();
+  const scrolling = await drain(setup(t), jobs(80, 0), 180000);
+  assert.equal(scrolling.length, 80);
+  assert.equal(mostInWindow(scrolling), maxPerWindow);
+});
+
+test('there is no burst while recovering from a 429', async (t) => {
+  const env = setup(t);
+  env.limiter.report('limited', 100);
+  const times = await drain(env, jobs(4, 0), 10000);
+  assert.ok(gaps(times).every((g) => g >= 2000), `${times}`);
+});
+
+test('a restarted worker remembers what was already sent', async (t) => {
+  const env = setup(t);
+  assert.equal((await drain(env, jobs(burst, 0), 8000)).length, burst);
+  const restarted = new Limiter();
+  restarted.restore(JSON.parse(JSON.stringify(env.limiter.snapshot())));
+  const times = await drain({ ...env, limiter: restarted }, jobs(3, 0), 5000);
+  assert.ok(gaps(times).every((g) => g >= 1000), `${times}`);
 });
 
 test('lower priority goes first, then the active tab, then the oldest', async (t) => {
@@ -96,9 +140,9 @@ test('a restored limiter keeps its pause and clamps bad values', (t) => {
   const copy = new Limiter();
   copy.restore(limiter.snapshot());
   assert.deepEqual(copy.snapshot(), limiter.snapshot());
-  copy.restore({ interval: 1, pausedUntil: 1e15, failures: -3, lastGrant: 1e15 });
+  copy.restore({ interval: 1, pausedUntil: 1e15, failures: -3, lastGrant: 1e15, grants: [null, { at: 1e15 }, 'x'] });
   assert.deepEqual(copy.snapshot(), {
-    interval: DEFAULTS.minInterval, pausedUntil: START + DEFAULTS.maxBackoff, failures: 0, lastGrant: START,
+    interval: DEFAULTS.minInterval, pausedUntil: START + DEFAULTS.maxBackoff, failures: 0, lastGrant: START, grants: [],
   });
   copy.restore(undefined);
 });
